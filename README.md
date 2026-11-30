@@ -96,3 +96,11 @@ Open educational tool, free for schools to use and adapt.
 4. Check every fact, then download the MP4.
 ## FastRouter credits (paid_gateways)
 `FreeLLM(paid_gateways=["fastrouter"])` (default; env `FREELLM_PAID_GATEWAYS="a,b"`, empty = none) lets models of that gateway be used even though they are priced, because you hold free starting credits there. Credits are spent ONLY on models you list in the task order (`DEFAULT_TASK_ORDER` starts with Gemini 3.1 Pro / 2.5 Pro) or name with `model="..."`. Google's own free tier still skips its Pro models. When credits run out the gateway answers 402 and that model is skipped for the day.
+
+### Mistral, OpenRouter, attempts, script size
+- Mistral Medium / Large / Magistral are treated as paid (they answer 402 "You need a subscription" on a free key); Mistral small / codestral stay available. `FREELLM_SKIP_GATEWAYS="mistral"` removes a gateway completely.
+- Task orders now include OpenRouter free models (Nemotron Ultra, Gemma 4 31B, Nemotron 3 Nano, `openrouter/free`).
+- `max_attempts` default is 10 (instant failures do not count); the script-writer prompt has word limits and `trim_plan()` enforces them.
+
+### Timeouts
+A model that times out is skipped for 3 hours (`FREELLM_TIMEOUT_COOLDOWN` seconds) instead of being retried on every request. Kimi sits late in the task orders. Test one model alone: `python freellm.py ask --model "kimi k3.1 pro" "Say hello"`.
