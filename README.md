@@ -104,3 +104,6 @@ Open educational tool, free for schools to use and adapt.
 
 ### Timeouts
 A model that times out is skipped for 3 hours (`FREELLM_TIMEOUT_COOLDOWN` seconds) instead of being retried on every request. Kimi sits late in the task orders. Test one model alone: `python freellm.py ask --model "kimi k3.1 pro" "Say hello"`.
+
+### Fast fact-checker
+The fact-checker uses its own task `factcheck` (fast 20B+ models first: gpt-oss-120b on Cerebras/Groq, Qwen 27-32B, Gemma 4 31B), a different model from the script-writer when possible, and falls back to the planning models. The Inspector is plain code (no LLM).
