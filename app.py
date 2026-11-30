@@ -2,11 +2,13 @@
 VidyaChitra AI (विद्याचित्र — "Knowledge in Motion")
 Educational vector-video generator for rural classrooms.
 
-Prompt -> best free LLM (via freellm.py router) -> Remotion TSX scene -> 720p MP4.
+Short topic -> script-writer LLM (detailed steps) -> fact-checker LLM -> teacher reviews/edits the steps
+-> code-writer LLM (Remotion TSX scene) -> checks + auto-repair -> 6-30 second 720p MP4.
 
 Developed by K M Ramyasri, TGT — Suthukeny High School.
 """
 
+import json
 import os
 import re
 import shutil
@@ -16,13 +18,24 @@ import uuid
 from pathlib import Path
 
 import streamlit as st
+import animation_kit as ak
+from pipeline_ui import Pipeline
 from freellm import GATEWAYS, AllModelsFailed, FreeLLM, all_gateways, normalize_row
 
 APP_DIR = Path(__file__).parent.resolve()
 JOBS_DIR = APP_DIR / "jobs"          # per-request Remotion projects (inside APP_DIR so node_modules resolves)
 TEMPLATE_SRC = APP_DIR / "src"
-RENDER_TIMEOUT_SEC = 300
-MAX_REPAIR_ATTEMPTS = 2
+RENDER_TIMEOUT_SEC = 300             # minimum; longer videos get more (see render_timeout)
+MAX_REPAIR_ATTEMPTS = 3
+CODE_MAX_TOKENS = 12000              # a detailed 15-30 s scene is long
+# Ready-made art the code-writer may import (copied into every job folder). Put these files in src/ next to Root.tsx.
+ART_MAP = {
+    "People.tsx": ["Person"],
+    "World.tsx": ["VillageWorld", "BanyanTree"],
+    "Illustrations.tsx": ["Germ", "Bubble", "Faucet", "Water", "CheckBadge", "Sparkle"],
+}
+ART_FILES = [f for f in ART_MAP if (TEMPLATE_SRC / f).exists()]
+ART_COMPONENTS = [c for f in ART_FILES for c in ART_MAP[f]]
 JOB_MAX_AGE_SEC = 60 * 60            # clean job folders older than 1 hour
 
 # --- PAGE CONFIGURATION ---
@@ -174,7 +187,7 @@ def get_router() -> VidyaLLM:
 router = get_router()
 
 TASK_MODES = {
-    "Best coder (recommended)": dict(task="coding", prefer="quality"),
+    "Best coder (recommended)": dict(task="animation", prefer="quality"),
     "Strongest reasoning": dict(task="reasoning", prefer="quality"),
     "Fastest": dict(task="coding", prefer="speed"),
 }
@@ -212,6 +225,9 @@ with st.sidebar:
             top = router.candidates(**route_filters)[:3]
             if top:
                 st.caption("Next picks: " + ", ".join(f"`{m['uid']}`" for m in top))
+            skipped = router.blocked()
+            if skipped:
+                st.caption("Skipped right now: " + "; ".join(f"`{b['what']}` ({b['reason'][:40]})" for b in skipped[:6]))
         except Exception as e:
             st.caption(f"Status unavailable: {e}")
 
@@ -226,6 +242,8 @@ with st.sidebar:
         ["Simple English", "English + Tamil Terms", "English + Hindi Terms"],
     )
     class_level = st.selectbox("Class Level", ["Class 3–5", "Class 6–8", "Class 9–10"], index=1)
+    if not ART_FILES:
+        st.caption("ℹ️ Optional art library not found in src/ (People.tsx, World.tsx, Illustrations.tsx): scenes are drawn from scratch.")
     st.info(
         "**Why Remotion for Rural Schools?**\n"
         "- Renders crisp 720p vector animations on cloud servers\n"
@@ -246,25 +264,12 @@ SAMPLE_PROMPTS = {
     "🤖 Impact of AI on Office Jobs": "Show a worker typing at a computer desk, a red 'AI Automation Active' alert appearing on screen, and the worker sadly walking out the exit door.",
 }
 
-SYSTEM_PROMPT = """
-You are an expert Remotion (React + TypeScript) and educational SVG animator creating visual lessons for rural school students.
-Given a lesson topic, output ONLY valid TypeScript React code for a component named `DynamicScene`.
-
-STRICT RULES:
-1. First lines must be:
-   import React from 'react';
-   import { AbsoluteFill, useCurrentFrame, interpolate, spring, useVideoConfig } from 'remotion';
-   Import nothing else.
-2. Export `export const DynamicScene: React.FC = () => { ... }`. No default export.
-3. Render everything inside `<AbsoluteFill style={{ backgroundColor: '#0f172a', fontFamily: 'sans-serif' }}>` containing a single `<svg width="1280" height="720" viewBox="0 0 1280 720">`.
-4. Use clean, colorful, well-proportioned SVG shapes (`<rect>`, `<circle>`, `<ellipse>`, `<path>`, `<line>`, `<polygon>`, `<g>`, `<text>`) with clear educational labels (fontSize >= 22) and a top title banner.
-5. Animate movement, opacity, scale, or flow across 180 frames (6 seconds at 30fps) using
-   `interpolate(frame, [a, b], [x, y], { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' })`.
-   Input ranges passed to interpolate MUST be strictly increasing. Use `frame % N` for loops.
-6. Never use external image URLs, CSS imports, fonts, hooks other than the imported ones, Math.random, or third-party libraries — 100% pure inline SVG.
-7. Keep every element inside the 1280x720 canvas. Keep facts scientifically and mathematically accurate.
-8. Output ONLY raw TypeScript code. Do NOT wrap in ``` fences or add explanations.
-"""
+def build_user_prompt(topic: str, seconds: int, board: str | None) -> str:
+    """The long professional brief (design system, motion rules, acts, ready-made art) + the reviewed steps."""
+    return ak.build_animation_prompt(
+        f"{subject}: {topic}", "remotion", duration_s=seconds, audience=f"{class_level} students in a rural Indian school",
+        language=language_note, storyboard=board, components=ART_COMPONENTS,
+    )
 
 
 # --- CODE HELPERS ---
@@ -286,17 +291,42 @@ def extract_code(text: str) -> str:
 
 
 def validate_code(code: str) -> str | None:
-    """Cheap static checks before spending time on a render. Returns an error message or None."""
+    """Hard static checks before spending time on a render. Returns an error message or None."""
     if not code:
         return "The model returned empty code."
+    if code.count("{") != code.count("}") or code.count("(") != code.count(")"):
+        return "Unbalanced braces/parentheses: the code looks cut off. Return the COMPLETE file."
     if "export const DynamicScene" not in code and "export function DynamicScene" not in code:
         return "Code must contain `export const DynamicScene: React.FC = () => { ... }`."
     if re.search(r"https?://", code):
         return "Code must not reference external URLs; use pure inline SVG."
     for mod in re.findall(r"from\s+['\"]([^'\"]+)['\"]", code):
-        if mod not in ("react", "remotion"):
-            return f"Import from '{mod}' is not allowed; only 'react' and 'remotion' are installed."
+        allowed = ("react", "remotion") + tuple(f"./{f[:-4]}" for f in ART_FILES)
+        if mod not in allowed:
+            return f"Import from '{mod}' is not allowed; only {', '.join(repr(a) for a in allowed)} exist."
     return None
+
+
+def inspect_code(code: str, plan, seconds: int) -> tuple[str | None, str, list]:
+    """The inspector. Returns (hard_error, quality_feedback, checklist) - the checklist is what the pipeline panel shows.
+    hard_error: unusable code (bad import, cut off). quality_feedback: renders, but too plain / a planned text is missing."""
+    hard = validate_code(code)
+    items = [(hard is None, "Imports allowed and code complete" if hard is None else hard)]
+    if hard is not None:
+        return hard, "", items
+    problems = ak.quality_report(code, "remotion", duration_s=seconds)
+    items.append((not problems, "Visually rich enough (motion, colour, detail)" if not problems else problems[0][:150]))
+    items += [(False, p[:150]) for p in problems[1:4]]
+    missing = ak.missing_texts(plan, code) if plan is not None else []
+    if plan is not None and plan.on_screen_texts:
+        n = len(plan.on_screen_texts)
+        items.append((not missing, f"All {n} planned on-screen texts are in the code" if not missing
+                      else f"{len(missing)} of {n} planned texts missing: " + "; ".join(missing)[:140]))
+        if missing:
+            problems.append("The plan says these texts must appear on screen, but they are missing from the code. "
+                            "Add each one (exact wording), animated in at the right beat:\n- " + "\n- ".join(missing))
+    feedback = "" if not problems else "It renders, but needs improving:\n- " + "\n- ".join(problems)
+    return None, feedback, items
 
 
 def summarize_render_error(raw: str) -> str:
@@ -308,33 +338,54 @@ def summarize_render_error(raw: str) -> str:
     return picked[-2000:]
 
 
-def call_llm_for_tsx(prompt_text: str, previous_code: str = "", error_feedback: str = "",
-                     exclude: list | None = None) -> tuple[str, str]:
-    """Ask the free-model router for scene code. Returns (code, 'gateway/model' that answered)."""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if error_feedback:
-        messages.append({"role": "user", "content": f"Topic: {prompt_text}"})
+def call_llm_for_tsx(user_prompt: str, previous_code: str = "", feedback: str = "",
+                     exclude: list | None = None, pin: str | None = None) -> tuple[str, str]:
+    """Ask the free-model router for scene code. Returns (code, 'gateway/model' that answered).
+    pin = a model name the teacher chose ("kimi k3"); if it is unavailable the router falls back to the best other model."""
+    messages = [{"role": "system", "content": ak.system_prompt("remotion")}, {"role": "user", "content": user_prompt}]
+    if feedback:
         messages.append({"role": "assistant", "content": previous_code or "(no code)"})
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "Your previous TSX code failed Remotion compilation/rendering with this error:\n"
-                    f"{error_feedback}\n\n"
-                    "Fix the problem and return the COMPLETE corrected component as raw TSX code only."
-                ),
-            }
-        )
-    else:
-        messages.append({"role": "user", "content": prompt_text})
-
+        messages.append({"role": "user", "content": (
+            "Your code has these problems. Fix ALL of them and return the COMPLETE corrected component as raw TSX only "
+            "(keep everything that already works, no explanations, nothing omitted):\n\n" + feedback[-3500:])})
     filters = dict(route_filters)
     if exclude:
         filters["exclude"] = exclude
-    # Prompts here are small (< 10K tokens), so freellm's auto context filter is off: with it on, models
-    # whose context size the gateway does not report (e.g. Cerebras) would be skipped needlessly.
-    res = router.chat(messages, temperature=0.2, max_tokens=5000, auto_context=False, **filters)
+    elif pin:
+        filters.update(model=pin, fallback=True)
+    # auto_context is off: prompts are < 15K tokens, and with it on, models whose context the gateway does not report would be skipped.
+    res = router.chat(messages, temperature=0.2, max_tokens=CODE_MAX_TOKENS, auto_context=False, **filters)
     return extract_code(res.text), f"{res.gateway}/{res.model_id}"
+
+
+def make_plan(topic: str, seconds: int, pipe: Pipeline, pin: str | None = None):
+    """Script-writer model expands the short topic into detailed beats; a second model fact-checks them.
+    The pipeline panel follows along through the on_stage callback and the router's live events."""
+    def on_stage(name: str, state: str, **info) -> None:
+        key = "script" if name == "scriptwriter" else "check"
+        if state == "start":
+            pipe.begin(key)
+        elif state == "skip":
+            pipe.skip(key, "not needed")
+        elif key == "script":
+            if info.get("ok"):
+                p = info["plan"]
+                pipe.end(key, note=f"{len(p.beats)} steps written: {p.title or 'untitled'}")
+            else:
+                pipe.end(key, ok=False, note="Model did not return structured steps; its free text will be used instead.")
+        else:
+            if info.get("ok"):
+                fixes = info["plan"].corrections
+                pipe.end(key, note=("Corrected: " + "; ".join(fixes)) if fixes else "Checked: no changes needed.")
+            else:
+                pipe.end(key, ok=False, note="Fact-check unavailable; keeping the first plan.")
+
+    with router.listen(pipe.on_llm_event):
+        return ak.plan_animation(
+            router, f"{subject}: {topic}", "remotion", audience=f"{class_level} students in a rural Indian school",
+            duration_s=seconds, language=language_note, components=ART_COMPONENTS, verify=True,
+            model=pin, on_stage=on_stage,
+        )
 
 
 # --- RENDERING (isolated per job, so concurrent users never overwrite each other) ---
@@ -343,69 +394,101 @@ def make_job_dir() -> Path:
     job.mkdir(parents=True)
     shutil.copy(TEMPLATE_SRC / "index.ts", job / "index.ts")
     shutil.copy(TEMPLATE_SRC / "Root.tsx", job / "Root.tsx")
+    for art in ART_FILES:
+        shutil.copy(TEMPLATE_SRC / art, job / art)
     return job
 
 
-def render_remotion_video(job: Path, tsx_code: str) -> tuple[bool, str, Path]:
+def render_timeout(seconds: int) -> int:
+    return max(RENDER_TIMEOUT_SEC, int(seconds * 25))
+
+
+def render_remotion_video(job: Path, tsx_code: str, seconds: int) -> tuple[bool, str, Path]:
     (job / "DynamicScene.tsx").write_text(tsx_code, encoding="utf-8")
     output_mp4 = job / "lesson.mp4"
     cmd = [
         "npx", "--no-install", "remotion", "render",
         str(job / "index.ts"), "EducationalScene", str(output_mp4),
-        "--crf", "28", "--log", "error",
+        "--crf", "28", "--log", "error", f"--props={json.dumps({'seconds': seconds})}",
     ]
     browser = find_browser()
     if browser:
         cmd += ["--browser-executable", browser]
+    limit = render_timeout(seconds)
     try:
-        result = subprocess.run(
-            cmd, cwd=APP_DIR, capture_output=True, text=True, timeout=RENDER_TIMEOUT_SEC
-        )
+        result = subprocess.run(cmd, cwd=APP_DIR, capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
-        return False, f"Render timed out after {RENDER_TIMEOUT_SEC} seconds.", output_mp4
+        return False, f"Render timed out after {limit} seconds. Use a shorter video or a simpler scene.", output_mp4
     if result.returncode == 0 and output_mp4.exists():
         return True, "", output_mp4
     return False, summarize_render_error((result.stderr or "") + "\n" + (result.stdout or "")), output_mp4
 
 
-def generate_and_render(full_prompt: str, status, initial_code: str | None = None) -> dict:
-    """Generate (or take) code, then render with up to MAX_REPAIR_ATTEMPTS LLM self-repairs.
+def generate_and_render(topic: str, seconds: int, pipe: Pipeline, plan=None, storyboard: str | None = None,
+                        initial_code: str | None = None, pin: str | None = None) -> dict:
+    """Write code from the reviewed steps (or take `initial_code`), inspect, render, and auto-repair.
+    Every step is reported to `pipe` (the live pipeline panel).
 
-    Repair 1 lets the router pick again (usually the same model, which sees its own error).
-    Repair 2 excludes every model that already failed, so a fresh free model gets a turn.
+    Problems fed back to the model, in order: hard errors (bad imports, cut-off code), then quality problems
+    (too plain, a planned equation/label missing), then real Remotion compile/render errors.
+    The last repair excludes every model that already failed, so a fresh free model gets a turn.
     """
     use_llm = initial_code is None
     job = make_job_dir()
     models_used: list[str] = []
-    if use_llm:
-        status.write("🧠 Asking the best available free model for animation code...")
-        code, model = call_llm_for_tsx(full_prompt)
+    board = storyboard or (plan.to_text(seconds) if plan is not None else None)
+    user_prompt = build_user_prompt(topic, seconds, board) if use_llm else ""
+
+    def write(label: str, previous: str = "", feedback: str = "", exclude=None) -> str:
+        pipe.begin("code", note=label)
+        try:
+            with router.listen(pipe.on_llm_event):
+                code, model = call_llm_for_tsx(user_prompt, previous_code=previous, feedback=feedback, exclude=exclude, pin=pin)
+        except BaseException:
+            pipe.end("code", ok=False)
+            raise
         models_used.append(model)
-        status.write(f"✓ Code written by `{model}`")
+        pipe.end("code", note=f"{code.count(chr(10)) + 1} lines of code written by {model}")
+        return code
+
+    if use_llm:
+        steps = f" from {len(plan.beats)} reviewed steps" if plan is not None and plan.beats else (" from your edited steps" if storyboard else "")
+        code = write(f"Draft{steps}")
     else:
+        pipe.skip("code", "Using the code you edited")
         code = initial_code
 
     attempts = 0
     while True:
-        err = validate_code(code)
-        if err is None:
-            status.write("🎞️ Rendering 720p MP4 with Remotion (about 20–60 seconds)...")
-            ok, err, out = render_remotion_video(job, code)
+        pipe.begin("inspect")
+        err, soft, items = inspect_code(code, plan, seconds) if use_llm else (validate_code(code), "", [])
+        if not use_llm:
+            items = [(err is None, "Imports allowed and code complete" if err is None else err)]
+        pipe.check("inspect", items)
+        pipe.end("inspect", ok=(err is None and not soft), note=None)
+        if err is None and (not soft or attempts >= MAX_REPAIR_ATTEMPTS):
+            if soft:
+                pipe.note("inspect", "Still a little plain after the improvement rounds, rendering it as it is.")
+            pipe.begin("render", note=f"Remotion renders {seconds}s · 1280×720 · 30 fps (can take a few minutes)")
+            ok, rerr, out = render_remotion_video(job, code, seconds)
             if ok:
-                return {"ok": True, "code": code, "video": out.read_bytes(),
-                        "attempts": attempts, "models": models_used}
+                pipe.end("render", note=f"MP4 ready ({out.stat().st_size / 1e6:.2f} MB)")
+                return {"ok": True, "code": code, "video": out.read_bytes(), "attempts": attempts, "models": models_used,
+                        "seconds": seconds, "plan_text": board or "", "corrections": list(getattr(plan, "corrections", []) or [])}
+            pipe.end("render", ok=False, note=rerr[:300])
+            err = rerr
+        elif err is None:
+            err = soft
         if not use_llm or attempts >= MAX_REPAIR_ATTEMPTS:
-            return {"ok": False, "code": code, "error": err, "attempts": attempts, "models": models_used}
+            return {"ok": False, "code": code, "error": err, "attempts": attempts, "models": models_used, "seconds": seconds}
         attempts += 1
-        status.write(f"⚠️ Fixing a code problem via AI auto-repair (attempt {attempts}/{MAX_REPAIR_ATTEMPTS})...")
-        exclude = models_used if attempts >= 2 else None
+        first = err.strip().splitlines()[0][:110] if err.strip() else "problems found"
         try:
-            code, model = call_llm_for_tsx(full_prompt, previous_code=code, error_feedback=err, exclude=exclude)
+            code = write(f"Repair {attempts}/{MAX_REPAIR_ATTEMPTS}: {first}", previous=code, feedback=err,
+                         exclude=models_used if attempts >= MAX_REPAIR_ATTEMPTS else None)
         except AllModelsFailed as e:
             return {"ok": False, "code": code, "error": f"{err}\n\nAuto-repair unavailable: {e}",
-                    "attempts": attempts, "models": models_used}
-        models_used.append(model)
-        status.write(f"✓ Repair written by `{model}`")
+                    "attempts": attempts, "models": models_used, "seconds": seconds}
 
 
 def show_result(result: dict, topic: str) -> None:
@@ -415,7 +498,7 @@ def show_result(result: dict, topic: str) -> None:
         st.video(result["video"])
         size_mb = len(result["video"]) / (1024 * 1024)
         made_by = " → ".join(result.get("models") or []) or "edited by hand"
-        st.caption(f"File size: {size_mb:.2f} MB · 1280×720 · 6 seconds · Model: {made_by}")
+        st.caption(f"File size: {size_mb:.2f} MB · 1280×720 · {result.get('seconds', 6)} seconds · Model: {made_by}")
         safe = re.sub(r"[^a-zA-Z0-9]+", "_", topic)[:40].strip("_") or "lesson"
         st.download_button(
             label="⬇️ Download MP4 for Classroom / WhatsApp",
@@ -425,6 +508,11 @@ def show_result(result: dict, topic: str) -> None:
             use_container_width=True,
         )
     with code_col:
+        if result.get("plan_text"):
+            with st.expander("📝 Steps this video follows (teacher: please verify the facts)", expanded=False):
+                if result.get("corrections"):
+                    st.info("Fact-checker fixed: " + "; ".join(result["corrections"]))
+                st.text(result["plan_text"])
         st.subheader("💻 Generated React + SVG Code")
         st.code(result["code"], language="typescript")
 
@@ -433,6 +521,23 @@ def show_result(result: dict, topic: str) -> None:
 st.session_state.setdefault("last_result", None)
 st.session_state.setdefault("last_topic", "")
 st.session_state.setdefault("history", [])
+st.session_state.setdefault("plan_state", None)      # {"plan", "text", "topic", "seconds", "id"} while the teacher reviews the steps
+st.session_state.setdefault("pipe", None)            # the live pipeline panel's data (survives reruns)
+st.session_state.setdefault("last_plan", None)       # the script-writer's plan, shown in the mission report
+st.session_state.setdefault("job", None)             # work requested by a button; it runs at the BOTTOM of the page, under the pipeline panel
+
+MODEL_PRESETS = ["Auto (best available)", "kimi k3", "nemotron ultra", "mistral medium 3.5", "gemini 3.8 flash",
+                 "gemini 2.5 flash", "qwen3 coder", "qwen3.8 27b", "gpt oss 120b", "codestral", "Type a model name..."]
+
+
+def model_picker(label: str, key: str, help_text: str) -> str | None:
+    """Teacher's choice of model for one agent. None = let the router pick the best free one."""
+    choice = st.selectbox(label, MODEL_PRESETS, key=f"{key}_sel", help=help_text)
+    if choice.startswith("Type"):
+        typed = st.text_input("Model name (part of the name is enough)", key=f"{key}_txt", placeholder="e.g. llama 3.3 70b").strip()
+        return typed or None
+    return None if choice.startswith("Auto") else choice
+
 
 # --- MAIN WORKSPACE ---
 tab_create, tab_edit, tab_history, tab_help = st.tabs(
@@ -445,8 +550,27 @@ with tab_create:
         "✍️ Describe the Concept or Story to Animate:",
         value=SAMPLE_PROMPTS[selected_sample],
         height=110,
-        placeholder="Example: Explain how water evaporates from a pond, forms clouds, and falls as rain...",
+        placeholder="One short sentence is enough, e.g. 'Photosynthesis of a plant'. The AI will break it into detailed steps.",
     )
+    opt1, opt2 = st.columns([2, 3])
+    with opt1:
+        seconds = st.slider("⏱️ Video length / timeline (seconds)", min_value=6, max_value=30, value=15, step=3,
+                            help="Longer videos tell a fuller story (3 acts) and take longer to render.")
+    with opt2:
+        review_first = st.checkbox(
+            "📝 Show me the steps first, so I can check and edit them (recommended)", value=True,
+            help="An AI script-writer expands your sentence into step-by-step scenes and a second AI fact-checks them. "
+                 "You can read and change the steps before any video is made.",
+        )
+    with st.expander("⚙️ Advanced: animation engine and AI models"):
+        st.selectbox("🎬 Animation engine", ["Remotion — React + SVG, 720p MP4"], help="This server renders with Remotion only. "
+                     "The scenes are drawn as SVG inside Remotion.")
+        m1, m2 = st.columns(2)
+        with m1:
+            pin_script = model_picker("📝 Script-writer model", "pin_script", "Writes and fact-checks the steps. Auto is best.")
+        with m2:
+            pin_code = model_picker("💻 Code-writer model", "pin_code", "Writes the animation code. If your choice is busy or "
+                                    "out of quota today, the app falls back to the best other free model.")
 
     col1, _ = st.columns([1, 4])
     with col1:
@@ -456,40 +580,36 @@ with tab_create:
         if not user_topic.strip():
             st.warning("Please enter a science, math, or story prompt first.")
         else:
-            full_prompt = (
-                f"Subject: {subject}. Audience: {class_level} students in a rural Indian school. "
-                f"Label style: {language_note}. "
-                f"Create an engaging 6-second educational animation explaining: {user_topic}"
-            )
-            status_box = st.status("Generating educational animation...", expanded=True)
-            try:
-                result = generate_and_render(full_prompt, status_box)
-            except AllModelsFailed as e:
-                status_box.update(label="❌ No free model available right now", state="error")
-                st.error(
-                    "Every free model is busy or has used today's limit, or no API keys are set.\n\n"
-                    f"Details: {e}\n\n"
-                    "Try again in a few minutes, pick 'Any' for minimum model size, or add another free "
-                    "gateway key (Groq, Cerebras, Gemini...) in Secrets."
-                )
-                result = None
-            except Exception as e:
-                status_box.update(label="❌ Unexpected error", state="error")
-                st.error(f"Something went wrong: {e}")
-                result = None
+            st.session_state.plan_state = None
+            st.session_state.job = dict(kind="plan", topic=user_topic.strip(), seconds=seconds, review=review_first,
+                                        pin_script=pin_script, pin_code=pin_code)
 
-            if result and result["ok"]:
-                status_box.update(label="✅ Educational Video Ready!", state="complete", expanded=False)
-                st.session_state.last_result = result
-                st.session_state.last_topic = user_topic
-                st.session_state.history.insert(0, {"topic": user_topic, **result})
-                st.session_state.history = st.session_state.history[:5]
-            elif result:
-                status_box.update(label="❌ Render Failed", state="error")
-                st.error(f"Remotion render error (after {result['attempts']} repair attempts):\n\n{result['error']}")
-                st.info("Open the **Edit & Re-render Code** tab to fix the code by hand, or try again.")
-                st.session_state.last_result = {"ok": False, "code": result["code"]}
-                st.code(result["code"], language="typescript")
+    pstate = st.session_state.plan_state
+    if pstate:
+        st.divider()
+        st.subheader("📝 Step 1 of 2 — Check the steps")
+        st.caption("Each step is one thing the students will see. Fix anything that is scientifically wrong, add or delete steps, "
+                   "then press the button below. Keep the on-screen texts (equations, labels) exactly as you want them shown.")
+        plan = pstate["plan"]
+        if plan.corrections:
+            st.info("🔎 The fact-checker already fixed: " + "; ".join(plan.corrections))
+        if not plan.beats:
+            st.warning("The model did not return structured steps; its text plan is shown below and will still be used.")
+        st.caption("Plan written by: " + " → ".join(f"`{m}`" for m in plan.models))
+        edited_plan = st.text_area("Steps (editable)", value=pstate["text"], height=380, key=f"plan_edit_{pstate['id']}")
+        b1, b2, _ = st.columns([2, 1, 3])
+        with b1:
+            make_btn = st.button("🎬 Make the video from these steps", type="primary", use_container_width=True)
+        with b2:
+            cancel_btn = st.button("Cancel", use_container_width=True)
+        if cancel_btn:
+            st.session_state.plan_state = None
+            st.rerun()
+        if make_btn:
+            unchanged = edited_plan == pstate["text"]
+            st.session_state.job = dict(kind="video", topic=pstate["topic"], seconds=pstate["seconds"],
+                                        plan=plan if unchanged else None, storyboard=None if unchanged else edited_plan,
+                                        edited=not unchanged, pin_code=pin_code)
 
     last = st.session_state.last_result
     if last and last.get("ok"):
@@ -499,18 +619,12 @@ with tab_edit:
     st.markdown("Adjust the generated code (labels, colours, timing) and render again — no LLM call needed.")
     starter = (st.session_state.last_result or {}).get("code") or (TEMPLATE_SRC / "DynamicScene.tsx").read_text()
     edited_code = st.text_area("DynamicScene.tsx", value=starter, height=420, key=f"editor_{hash(starter)}")
+    edit_seconds = int((st.session_state.last_result or {}).get("seconds") or 6)
+    st.caption(f"Renders as a {edit_seconds}-second video (the length chosen when it was generated). Watch the pipeline at the bottom of the page; "
+               "the new video appears in the Create Lesson tab and in This Session's Videos.")
     if st.button("🎞️ Re-render Edited Code", type="primary"):
-        status_box = st.status("Rendering edited code...", expanded=True)
-        result = generate_and_render("", status_box, initial_code=edited_code)
-        if result["ok"]:
-            status_box.update(label="✅ Re-render complete", state="complete", expanded=False)
-            topic = st.session_state.last_topic or "edited_lesson"
-            st.session_state.history.insert(0, {"topic": f"{topic} (edited)", **result})
-            st.session_state.history = st.session_state.history[:5]
-            show_result(result, topic)
-        else:
-            status_box.update(label="❌ Render Failed", state="error")
-            st.error(result["error"])
+        st.session_state.job = dict(kind="rerender", topic=st.session_state.last_topic or "edited_lesson",
+                                    seconds=edit_seconds, code=edited_code)
 
 with tab_history:
     if not st.session_state.history:
@@ -527,20 +641,165 @@ with tab_help:
     st.markdown(
         """
 **How to use**
-1. Pick a sample lesson or describe your own topic in simple words.
-2. Choose the subject, class level and label language in the sidebar.
-3. Click **Generate Video**. The AI writes an SVG animation in code; Remotion renders it into an MP4.
-4. Download the MP4 and share it on WhatsApp or play it on the classroom projector.
+1. Pick a sample lesson or describe your own topic in one simple sentence.
+2. Choose the video length (6–30 seconds), the subject, class level and label language.
+3. Click **Generate Video**. An AI script-writer breaks the topic into detailed steps and a second AI fact-checks them.
+4. **Read the steps and fix anything wrong**, then press **Make the video from these steps**. An AI writes the animation in code; Remotion renders it into an MP4.
+5. Download the MP4 and share it on WhatsApp or play it on the classroom projector.
 
 **Tips for good results**
-- Describe 2–4 things that should move or appear, in order ("first…, then…, finally…").
-- Give exact numbers for maths ("a=3, b=4, c=5").
+- A short sentence is enough: the steps are written for you. Add your own ideas or exact numbers ("a=3, b=4, c=5") in the steps box.
+- Longer videos (15–30 s) tell a fuller story; they take longer to render.
 - If a label is wrong, fix it in **Edit & Re-render Code** — no need to regenerate.
 
 **Always check the video before class.** The animation is written by an AI model, so a teacher should
 verify every label and fact before showing it to students.
 """
     )
+
+# --- AGENT PIPELINE (bottom of the page): live while a job runs, frozen afterwards ---
+st.divider()
+st.subheader("🛰️ Agent Pipeline — live mission control")
+pipe_slot = st.empty()
+report_area = st.container()
+
+
+def run_job(job: dict) -> None:
+    """Runs the requested work; the pipeline panel above updates live. Ends with a rerun so the page shows the result."""
+    kind, topic, seconds = job["kind"], job["topic"], job["seconds"]
+    prior = st.session_state.pipe
+    pipe = prior if (kind == "video" and prior is not None) else Pipeline(topic, seconds)
+    pipe.attach(pipe_slot)
+    st.session_state.pipe = pipe
+    pin_code = job.get("pin_code")
+    plan = job.get("plan")
+    storyboard = job.get("storyboard")
+    stop_for_review = False
+    try:
+        if kind == "plan":
+            pins = ", ".join(f"{k}: {v}" for k, v in (("script-writer", job.get("pin_script")), ("code-writer", pin_code)) if v)
+            pipe.begin("brief", note=f"Topic: {topic}")
+            pipe.note("brief", f"Length {seconds}s · models: " + (pins or "automatic, best free model for each agent"))
+            pipe.end("brief")
+            try:
+                plan = make_plan(topic, seconds, pipe, job.get("pin_script"))
+            except AllModelsFailed as e:
+                pipe.end(pipe.cur or "script", ok=False, note=f"No planning model available: {str(e)[:200]}")
+                pipe.skip("check", "no plan to check")
+                plan = None
+            st.session_state.last_plan = plan
+            if plan is not None and job["review"]:
+                stop_for_review = True
+                pipe.hold("review", "Waiting for the teacher to read and approve the steps.")
+                st.session_state.plan_state = {"plan": plan, "text": plan.to_text(seconds), "topic": topic,
+                                               "seconds": seconds, "id": uuid.uuid4().hex[:8]}
+            else:
+                pipe.skip("review", "Review skipped" if plan is not None else "No plan, so nothing to review")
+        elif kind == "video":
+            pipe.end("review", note="Teacher approved the steps" + (" (edited them)" if job.get("edited") else ""))
+        else:   # rerender
+            for k in ("brief", "script", "check", "review"):
+                pipe.skip(k, None)
+            pipe.note("brief", f"Re-render of hand-edited code · {seconds}s")
+
+        if not stop_for_review:
+            if kind != "rerender" and plan is not None:
+                st.session_state.last_plan = plan
+            result = generate_and_render(topic, seconds, pipe, plan=plan, storyboard=storyboard,
+                                         initial_code=job.get("code") if kind == "rerender" else None, pin=pin_code)
+            if result["ok"]:
+                label = topic if kind != "rerender" else f"{topic} (edited)"
+                st.session_state.last_result = result
+                st.session_state.last_topic = topic
+                st.session_state.history.insert(0, {"topic": label, **result})
+                st.session_state.history = st.session_state.history[:5]
+                st.session_state.plan_state = None
+                pipe.finish(True, "Video delivered. Teacher: please verify every label and fact before class.")
+            else:
+                pipe.finish(False, "Render failed after the repair attempts. Open Edit & Re-render Code to fix by hand.")
+                st.session_state.last_result = {"ok": False, "code": result["code"], "seconds": seconds}
+                st.session_state.last_failure = result["error"]
+    except AllModelsFailed as e:
+        pipe.finish(False, f"No free model available: {str(e)[:240]}")
+        st.session_state.last_failure = ("Every free model is busy or has used today's limit, or no API keys are set. "
+                                         f"Details: {e}")
+    except Exception as e:
+        pipe.finish(False, f"Unexpected error: {type(e).__name__}: {str(e)[:240]}")
+        st.session_state.last_failure = f"Something went wrong: {e}"
+    st.rerun()
+
+
+def mission_report() -> None:
+    """What the agents produced, in plain view: script -> fact-check -> the storyboard the coder received -> the code."""
+    plan, res = st.session_state.last_plan, st.session_state.last_result
+    if plan is None and not res:
+        return
+    st.markdown("#### 🧾 Mission report — what each agent produced")
+    t_script, t_check, t_story, t_code = st.tabs(["📝 Scriptwriter output", "🔎 Fact-check", "🔁 Script → code", "💻 Code stats"])
+    with t_script:
+        if plan is None:
+            st.caption("No script was written for this video.")
+        elif not plan.beats:
+            st.warning("The model did not return structured steps. Its text:")
+            st.text(plan.raw)
+        else:
+            st.markdown(f"**{plan.title or plan.topic}**")
+            if plan.lesson:
+                st.caption("🎯 " + plan.lesson)
+            if plan.facts:
+                st.markdown("**Key facts the video must show correctly**\n" + "\n".join(f"- {f}" for f in plan.facts))
+            total = float(st.session_state.pipe.seconds if st.session_state.pipe else 15)
+            rows = []
+            for i, b in enumerate(plan.beats, 1):
+                a, z = float(b.get("start_pct", 0)) / 100 * total, float(b.get("end_pct", 100)) / 100 * total
+                vis = b.get("visuals")
+                rows.append({"Step": i, "Time": f"{a:.1f}–{z:.1f} s", "Scene": b.get("title", ""),
+                             "What happens": b.get("what_happens", ""),
+                             "Visuals": "; ".join(vis) if isinstance(vis, list) else (vis or ""),
+                             "Motion": b.get("motion", ""), "Caption": b.get("caption", ""),
+                             "On-screen text": b.get("on_screen_text", ""), "Students learn": b.get("takeaway", "")})
+            st.dataframe(rows, hide_index=True, use_container_width=True)
+            st.caption("Written by: " + " → ".join(f"`{m}`" for m in plan.models))
+    with t_check:
+        if plan is None or not plan.beats:
+            st.caption("No fact-check ran.")
+        elif plan.corrections:
+            st.markdown("**The fact-checker changed:**\n" + "\n".join(f"- {c}" for c in plan.corrections))
+        else:
+            st.success("The fact-checker found nothing to correct.")
+    with t_story:
+        story = (res or {}).get("plan_text") or (plan.to_text(st.session_state.pipe.seconds) if plan is not None and st.session_state.pipe else "")
+        st.caption("This is exactly what the code-writer received: every step with its frame range (30 frames = 1 second).")
+        st.text(story or "(nothing yet)")
+        if plan is not None and plan.on_screen_texts and res and res.get("code"):
+            missing = set(ak.missing_texts(plan, res["code"]))
+            st.markdown("**Did each planned on-screen text make it into the code?**")
+            for t in plan.on_screen_texts:
+                st.write(("❌ " if t in missing else "✅ ") + t)
+    with t_code:
+        if not res or not res.get("code"):
+            st.caption("No code yet.")
+        else:
+            code = res["code"]
+            used = [c for c in ART_COMPONENTS if re.search(rf"<{c}\b", code)]
+            st.write(f"**{code.count(chr(10)) + 1} lines** · ready-made art used: {', '.join(used) or 'none (all drawn from scratch)'}")
+            st.write("Models: " + " → ".join(f"`{m}`" for m in res.get("models", [])) + f" · {res.get('attempts', 0)} repair round(s)")
+
+
+job = st.session_state.job
+if job:
+    st.session_state.job = None
+    st.session_state.pop("last_failure", None)
+    run_job(job)                       # ends with st.rerun()
+else:
+    if st.session_state.pipe is not None:
+        st.session_state.pipe.attach(pipe_slot).refresh()
+    else:
+        pipe_slot.info("The agents are standing by. Press **Generate Video** and watch the mission run here.")
+    if st.session_state.get("last_failure"):
+        st.error(st.session_state.last_failure)
+    with report_area:
+        mission_report()
 
 # --- FOOTER ---
 st.divider()

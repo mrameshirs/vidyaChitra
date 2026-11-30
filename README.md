@@ -5,10 +5,13 @@ An educational vector-video generator for rural classrooms. A teacher types a sc
 *Developed by K M Ramyasri, TGT — Suthukeny High School.*
 
 ## Features
-- **Prompt → MP4**: 1280×720, 30 fps, 6-second lessons, usually under 2 MB.
+- **Short topic → detailed steps → MP4**: one line like "Photosynthesis of a plant" is expanded by an AI **script-writer** into step-by-step scenes, **fact-checked by a second AI**, shown to the teacher to edit, then turned into code. 1280×720, 30 fps, **6–30 second** lessons.
+- **Live agent pipeline** (bottom of the page, spy-thriller look): shows each stage, which free model is shortlisted / running / failed (and why) / selected, live timers, a timeline, and the script-writer output, the storyboard sent to the code-writer and a coverage check.
+- **Ready-made art**: human characters (boy, girl, man, woman, elder), a village world and science illustrations the AI can reuse.
+- **Choose the models**: Advanced expander lets the teacher pin a model for the script-writer and for the code-writer (falls back automatically).
 - **Classroom presets**: subject, class level (3–5 / 6–8 / 9–10), and label language (English, English + Tamil, English + Hindi).
 - **Free models only, with automatic failover**: `freellm.py` ranks free models for coding, records which gateways or models have used today's limit, and moves on to the next one. The sidebar shows each gateway's status today.
-- **Self-repairing generation**: if the AI's code fails to compile or render, the error goes back to the AI (up to 2 repairs). The second repair goes to a *different* free model.
+- **Self-repairing generation**: if the AI's code fails to compile or render, the error goes back to the AI (up to 3 repairs), and plain drafts or missing planned labels get an improvement round. The last repair goes to a *different* free model.
 - **Reasoning-model friendly**: `<think>` blocks and stray text are removed before the code is used.
 - **Edit & Re-render**: teachers can fix a label, colour or timing in the code and re-render without calling the AI again.
 - **Session gallery**: the last 5 videos stay available to download.
@@ -19,6 +22,8 @@ An educational vector-video generator for rural classrooms. A teacher types a sc
 vidyachitra-ai/
 ├── app.py                     # Streamlit UI, validation, Remotion runner
 ├── freellm.py                 # Quota-aware router over many free LLM gateways
+├── animation_kit.py           # Prompts, script-writer/fact-checker planner, quality checks
+├── pipeline_ui.py             # Live agent-pipeline panel
 ├── requirements.txt           # Python deps
 ├── packages.txt               # apt packages for Streamlit Cloud (Node, FFmpeg, Chromium)
 ├── package.json               # Remotion + React (pinned versions)
@@ -30,7 +35,10 @@ vidyachitra-ai/
 │   └── secrets.toml.example
 └── src/
     ├── index.ts               # Remotion entry
-    ├── Root.tsx               # Composition: EducationalScene, 1280x720, 30fps, 180 frames
+    ├── Root.tsx               # Composition: EducationalScene, 1280x720, 30fps, length from the `seconds` prop
+    ├── People.tsx             # Person: boy / girl / man / woman / elder, poses, walking
+    ├── World.tsx              # Village world: sky, hills, banyan tree, road
+    ├── Illustrations.tsx      # Germ, Bubble, Faucet, Water, CheckBadge, Sparkle
     └── DynamicScene.tsx       # Starter scene (template; generated scenes go to jobs/<id>/)
 ```
 
@@ -76,7 +84,15 @@ Check the router from a terminal: `python freellm.py status` or `python freellm.
 
 ## Notes for teachers
 - The animation is written by an AI model. **Check every label and fact before showing it in class**, and use the Edit tab to fix mistakes.
-- Generated code runs only inside the headless browser that renders the video. The app rejects scenes that import anything other than `react` and `remotion`, or that load external URLs.
+- Generated code runs only inside the headless browser that renders the video. The app rejects scenes that import anything other than `react`, `remotion` and the local art files (`./People`, `./World`, `./Illustrations`), or that load external URLs.
 
 ## License
 Open educational tool, free for schools to use and adapt.
+
+## Using the app
+1. Type one short sentence, pick the video length (6–30 s).
+2. **Generate Video** → the script-writer and fact-checker run (watch the pipeline at the bottom).
+3. Read and edit the steps, then **Make the video from these steps**.
+4. Check every fact, then download the MP4.
+## FastRouter credits (paid_gateways)
+`FreeLLM(paid_gateways=["fastrouter"])` (default; env `FREELLM_PAID_GATEWAYS="a,b"`, empty = none) lets models of that gateway be used even though they are priced, because you hold free starting credits there. Credits are spent ONLY on models you list in the task order (`DEFAULT_TASK_ORDER` starts with Gemini 3.1 Pro / 2.5 Pro) or name with `model="..."`. Google's own free tier still skips its Pro models. When credits run out the gateway answers 402 and that model is skipped for the day.
